@@ -1,8 +1,8 @@
 //! HID++ 0x8100 onboard profiles: the settings the mouse keeps in its own
 //! flash (DPI, report rate, buttons, G-shift layer, onboard lighting).
 //!
-//! Layout (profile format 0x05, G502 X family; cross-checked against
-//! libratbag and a dump of a real G502 X PLUS):
+//! Layout (profile formats 0x01-0x05: G502 LIGHTSPEED/HERO and the G502 X
+//! family; cross-checked against libratbag and a dump of a real G502 X PLUS):
 //!
 //!   sector 0x0000  directory: per profile [addr_hi, addr_lo, enabled, 0xFF], 0xFFFF end
 //!   sector 0x0001.. user profiles, 0x0101.. ROM (factory) profiles
@@ -47,6 +47,37 @@ pub const G502X_BUTTONS: &[&str] = &[
     "Wheel scroll down",
     "Wheel scroll up",
 ];
+
+/// Label each button slot by its factory binding (for mice whose physical
+/// slot order isn't hard-coded here). `count` is the descriptor's button count.
+pub fn names_from_factory(rom: &[u8], count: u8) -> Vec<String> {
+    let n = (count as usize).clamp(1, SLOTS);
+    (0..n)
+        .map(|i| {
+            if rom.len() < OFF_BUTTONS + 4 * SLOTS || !crc_ok(rom) {
+                return format!("Button {}", i + 1);
+            }
+            let a = Action::decode(&rom[OFF_BUTTONS + 4 * i..OFF_BUTTONS + 4 * i + 4]);
+            let what = match a {
+                Action::Mouse { button: 1 } => "Left click".into(),
+                Action::Mouse { button: 2 } => "Right click".into(),
+                Action::Mouse { button: 3 } => "Wheel click".into(),
+                Action::Mouse { button: 4 } => "Back".into(),
+                Action::Mouse { button: 5 } => "Forward".into(),
+                Action::Special { code: 1 } => "Wheel tilt left".into(),
+                Action::Special { code: 2 } => "Wheel tilt right".into(),
+                Action::Special { code: 3 } => "DPI up".into(),
+                Action::Special { code: 4 } => "DPI down".into(),
+                Action::Special { code: 5 } => "DPI cycle".into(),
+                Action::Special { code: 7 } => "Sniper".into(),
+                Action::Special { code: 8 | 9 | 10 } => "Profile".into(),
+                Action::Special { code: 11 } => "G-shift".into(),
+                _ => String::new(),
+            };
+            if what.is_empty() { format!("Button {}", i + 1) } else { format!("{what} (button {})", i + 1) }
+        })
+        .collect()
+}
 
 /// Binding slots in a profile (the mouse reports 11 buttons, but slots 11-12
 /// hold the wheel's scroll actions, which are remappable too).
@@ -388,6 +419,16 @@ mod tests {
                 assert_eq!(out[i], s[i], "byte {i}");
             }
         }
+    }
+
+    #[test]
+    fn factory_names() {
+        let names = names_from_factory(&fixture("0001"), 11);
+        assert_eq!(names.len(), 11);
+        assert_eq!(names[0], "Left click (button 1)");
+        assert_eq!(names[4], "Sniper (button 5)");
+        assert_eq!(names[10], "DPI down (button 11)");
+        assert_eq!(names_from_factory(&[0u8; 16], 3), vec!["Button 1", "Button 2", "Button 3"]);
     }
 
     #[test]

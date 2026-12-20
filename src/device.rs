@@ -49,7 +49,7 @@ pub struct OnboardData {
     pub descriptor: Descriptor,
     pub active: u8,
     pub profiles: Vec<onboard::Profile>,
-    pub button_names: Vec<&'static str>,
+    pub button_names: Vec<String>,
     /// Hex of every user sector read (directory + profiles), for backups.
     pub raw: std::collections::BTreeMap<String, String>,
 }
@@ -74,15 +74,43 @@ const BATTERY_POLL: Duration = Duration::from_secs(60);
 const OFFLINE_PING: Duration = Duration::from_secs(4);
 const RESCAN: Duration = Duration::from_secs(3);
 
+/// Which battery feature the mouse has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BatKind {
+    /// UNIFIED_BATTERY 0x1004 (G502 X family and newer): reports a percentage.
+    Unified,
+    /// BATTERY_VOLTAGE 0x1001 (G502 LIGHTSPEED, G703/G903, G Pro Wireless...):
+    /// reports millivolts; the percentage is estimated from a Li-ion curve.
+    Voltage,
+}
+
+/// Which lighting feature the mouse has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LedKind {
+    /// RGB_EFFECTS 0x8071: one cluster driven after claiming the LED pipeline.
+    Rgb,
+    /// COLOR_LED_EFFECTS 0x8070 (G502 LIGHTSPEED / HERO era): one effect per
+    /// zone (G502 LIGHTSPEED: logo + DPI indicator), set zone by zone.
+    Color,
+}
+
+/// One lighting zone/cluster: its id and (effect id, effect index) table.
+#[derive(Debug, Clone)]
+struct Zone {
+    id: u8,
+    effects: Vec<(u16, u8)>,
+}
+
 struct Session {
     link: Link,
     online: bool,
     name: String,
     bat: Option<u8>,
+    bat_kind: BatKind,
     rgb: Option<u8>,
+    led_kind: LedKind,
     obp: Option<u8>,
-    /// (effect id, effect index) for cluster 0
-    effects: Vec<(u16, u8)>,
+    zones: Vec<Zone>,
     percent: Option<u8>,
     charging: bool,
     full: bool,
@@ -111,19 +139,44 @@ impl Session {
     /// Resolve feature indices and effect table. Called on each (re)connect;
     /// cheap enough, and indices can differ between wired and wireless.
     fn discover(&mut self) -> hidpp::Result<()> {
-        self.bat = self.link.feature(hidpp::FEAT_UNIFIED_BATTERY)?;
-        self.rgb = self.link.feature(hidpp::FEAT_RGB_EFFECTS)?;
+        (self.bat, self.bat_kind) = match self.link.feature(hidpp::FEAT_UNIFIED_BATTERY)? {
+            Some(i) => (Some(i), BatKind::Unified),
+            None => (self.link.feature(hidpp::FEAT_BATTERY_VOLTAGE)?, BatKind::Voltage),
+        };
+        (self.rgb, self.led_kind) = match self.link.feature(hidpp::FEAT_RGB_EFFECTS)? {
+            Some(i) => (Some(i), LedKind::Rgb),
+            None => (self.link.feature(hidpp::FEAT_COLOR_LED_EFFECTS)?, LedKind::Color),
+        };
         self.obp = self.link.feature(hidpp::FEAT_ONBOARD_PROFILES)?;
         if self.name.is_empty() {
             self.name = self.read_name().unwrap_or_else(|| "Logitech mouse".into());
         }
-        self.effects.clear();
-        if let Some(rgb) = self.rgb {
-            let z = self.link.request(rgb, 0, &[0x00, 0xFF, 0x00])?;
-            let count = z[4];
-            for e in 0..count {
-                let r = self.link.request(rgb, 0, &[0x00, e, 0x00])?;
-                self.effects.push((u16::from_be_bytes([r[2], r[3]]), e));
+        self.zones.clear();
+        let Some(rgb) = self.rgb else { return Ok(()) };
+        match self.led_kind {
+            LedKind::Rgb => {
+                let z = self.link.request(rgb, 0, &[0x00, 0xFF, 0x00])?;
+                let count = z[4];
+                let mut effects = Vec::new();
+                for e in 0..count {
+                    let r = self.link.request(rgb, 0, &[0x00, e, 0x00])?;
+                    effects.push((u16::from_be_bytes([r[2], r[3]]), e));
+                }
+                self.zones.push(Zone { id: 0, effects });
+            }
+            LedKind::Color => {
+                // getInfo -> [zone count], getZoneInfo(z) -> [z, location(2), effect count],
+                // getZoneEffectInfo(z, i) -> [z, i, effect id(2), ...]
+                let zone_count = self.link.request(rgb, 0, &[])?[0];
+                for z in 0..zone_count {
+                    let info = self.link.request(rgb, 1, &[z])?;
+                    let mut effects = Vec::new();
+                    for e in 0..info[3] {
+                        let r = self.link.request(rgb, 2, &[z, e])?;
+                        effects.push((u16::from_be_bytes([r[2], r[3]]), e));
+                    }
+                    self.zones.push(Zone { id: info[0], effects });
+                }
             }
         }
         Ok(())
@@ -143,22 +196,38 @@ impl Session {
 
     fn read_battery(&mut self) -> hidpp::Result<()> {
         if let Some(b) = self.bat {
-            let r = self.link.request(b, 1, &[])?;
+            // UNIFIED_BATTERY: get_status is fn 1. BATTERY_VOLTAGE: get_voltage is fn 0.
+            let func = if self.bat_kind == BatKind::Unified { 1 } else { 0 };
+            let r = self.link.request(b, func, &[])?;
             self.set_battery(&r);
         }
         self.last_battery = Instant::now();
         Ok(())
     }
 
-    /// UNIFIED_BATTERY status: [percent, level flags, charging status, ext power]
     fn set_battery(&mut self, r: &[u8]) {
-        self.percent = if r[0] > 0 { Some(r[0].min(100)) } else { level_estimate(r[1]) };
-        self.charging = matches!(r[2], 1 | 2 | 4);
-        self.full = r[2] == 3;
+        match self.bat_kind {
+            // UNIFIED_BATTERY status: [percent, level flags, charging status, ext power]
+            BatKind::Unified => {
+                self.percent = if r[0] > 0 { Some(r[0].min(100)) } else { level_estimate(r[1]) };
+                self.charging = matches!(r[2], 1 | 2 | 4);
+                self.full = r[2] == 3;
+            }
+            // BATTERY_VOLTAGE: [millivolts (u16 BE), flags]; flags bit 7 = on
+            // external power, bits 0-2 = 0 charging, 1 full, 2 slow charging.
+            BatKind::Voltage => {
+                let mv = u16::from_be_bytes([r[0], r[1]]);
+                let ext = r[2] & 0x80 != 0;
+                let st = r[2] & 0x07;
+                self.charging = ext && matches!(st, 0 | 2);
+                self.full = ext && st == 1;
+                self.percent = if self.full { Some(100) } else { voltage_percent(mv) };
+            }
+        }
     }
 
-    fn effect_index(&self, id: u16) -> Option<u8> {
-        self.effects.iter().find(|(e, _)| *e == id).map(|(_, i)| *i)
+    fn effect_index(zone: &Zone, id: u16) -> Option<u8> {
+        zone.effects.iter().find(|(e, _)| *e == id).map(|(_, i)| *i)
     }
 
     fn apply(&mut self, light: &Light) -> hidpp::Result<()> {
@@ -169,22 +238,28 @@ impl Session {
             if let Some(o) = self.obp {
                 let _ = self.link.request(o, 1, &[0x01]);
             }
-            self.link.request(rgb, 5, &[0x01, 0x03, 0x04])?;
+            // Only 0x8071 has software-control arbitration; 0x8070 takes effects directly.
+            if self.led_kind == LedKind::Rgb {
+                self.link.request(rgb, 5, &[0x01, 0x03, 0x04])?;
+            }
             self.claimed = true;
         }
 
         let (id, params) = self.effect_params(light);
-        let idx = self
-            .effect_index(id)
-            .or_else(|| self.effect_index(FX_STATIC))
-            .or_else(|| self.effect_index(FX_DISABLED))
-            .unwrap_or(0);
-        let mut payload = [0u8; 13];
-        payload[0] = 0; // cluster
-        payload[1] = idx;
-        payload[2..12].copy_from_slice(&params);
-        payload[12] = 0x01;
-        self.link.request(rgb, 1, &payload)?;
+        // 0x8071 setEffectByIndex is fn 1; 0x8070 setZoneEffect is fn 3. Same payload.
+        let func = if self.led_kind == LedKind::Rgb { 1 } else { 3 };
+        for zone in self.zones.clone() {
+            let idx = Self::effect_index(&zone, id)
+                .or_else(|| Self::effect_index(&zone, FX_STATIC))
+                .or_else(|| Self::effect_index(&zone, FX_DISABLED))
+                .unwrap_or(0);
+            let mut payload = [0u8; 13];
+            payload[0] = zone.id;
+            payload[1] = idx;
+            payload[2..12].copy_from_slice(&params);
+            payload[12] = 0x01;
+            self.link.request(rgb, func, &payload)?;
+        }
         self.applied_sig = Some(self.sig(light));
         Ok(())
     }
@@ -333,13 +408,14 @@ impl Session {
 
     fn read_onboard(&mut self) -> Result<OnboardData, String> {
         let d = self.descriptor()?;
-        if d.profile_format != 0x05 {
-            return Err(format!(
-                "onboard profile format {:#04x} isn't supported yet (built for the G502 X family)",
-                d.profile_format
-            ));
+        // Formats 1-5 share the sector layout (G502 LIGHTSPEED/HERO and G502 X alike).
+        if !(0x01..=0x05).contains(&d.profile_format) {
+            return Err(format!("onboard profile format {:#04x} isn't supported yet", d.profile_format));
         }
         let size = d.sector_size as usize;
+        if size < 255 {
+            return Err(format!("onboard sector size {size} isn't supported"));
+        }
         let count = d.profile_count as usize;
         let mut raw = std::collections::BTreeMap::new();
         let dir = self.read_sector(0x0000, size)?;
@@ -364,13 +440,15 @@ impl Session {
             profiles.push(onboard::Profile::parse(slot, enabled[i], &sector, from_rom));
         }
         let active = self.active_profile().unwrap_or(1);
-        Ok(OnboardData {
-            descriptor: d,
-            active,
-            profiles,
-            button_names: onboard::G502X_BUTTONS.to_vec(),
-            raw,
-        })
+        let button_names = if d.profile_format == 0x05 {
+            onboard::G502X_BUTTONS.iter().map(|s| s.to_string()).collect()
+        } else {
+            // Other mice: name each slot after what its factory profile does
+            // with it, so the list is right whatever the slot order is.
+            let rom = self.read_sector(0x0101, size)?;
+            onboard::names_from_factory(&rom, d.button_count)
+        };
+        Ok(OnboardData { descriptor: d, active, profiles, button_names, raw })
     }
 
     fn write_onboard(&mut self, profiles: &[onboard::Profile], active: u8, light: &Light) -> Result<String, String> {
@@ -479,6 +557,33 @@ fn battery_bucket(percent: Option<u8>, charging: bool) -> Option<u8> {
     })
 }
 
+/// Li-ion discharge curve under light load: (millivolts, percent), descending.
+const VOLTAGE_CURVE: &[(u16, u8)] = &[
+    (4150, 100), (4060, 90), (3990, 80), (3920, 70), (3860, 60), (3810, 50),
+    (3780, 40), (3750, 30), (3720, 20), (3680, 10), (3640, 5), (3580, 2), (3500, 0),
+];
+
+fn voltage_percent(mv: u16) -> Option<u8> {
+    if mv == 0 {
+        return None;
+    }
+    let (top, bottom) = (VOLTAGE_CURVE[0], VOLTAGE_CURVE[VOLTAGE_CURVE.len() - 1]);
+    if mv >= top.0 {
+        return Some(100);
+    }
+    if mv <= bottom.0 {
+        return Some(0);
+    }
+    for w in VOLTAGE_CURVE.windows(2) {
+        let ((hv, hp), (lv, lp)) = (w[0], w[1]);
+        if mv >= lv {
+            let frac = (mv - lv) as u32 * (hp - lp) as u32 / (hv - lv) as u32;
+            return Some(lp + frac as u8);
+        }
+    }
+    None
+}
+
 fn level_estimate(flags: u8) -> Option<u8> {
     match flags {
         f if f & 0x08 != 0 => Some(90),
@@ -528,9 +633,11 @@ fn new_session(link: Link) -> Session {
         online: false,
         name: String::new(),
         bat: None,
+        bat_kind: BatKind::Unified,
         rgb: None,
+        led_kind: LedKind::Rgb,
         obp: None,
-        effects: Vec::new(),
+        zones: Vec::new(),
         percent: None,
         charging: false,
         full: false,
@@ -666,7 +773,8 @@ pub fn run(rx: Receiver<Cmd>, mut light: Light, emit: impl Fn(Event)) {
                 }
                 continue;
             }
-            // Battery change event (function 0, swid 0) from UNIFIED_BATTERY.
+            // Battery change event (function 0, swid 0): same payload as the
+            // status read for both UNIFIED_BATTERY and BATTERY_VOLTAGE.
             if s.online && Some(n[2]) == s.bat && n[3] == 0x00 && n[1] == s.link.index {
                 s.set_battery(&n[4..]);
                 if s.needs_reapply(&light) {
@@ -711,5 +819,27 @@ pub fn run(rx: Receiver<Cmd>, mut light: Light, emit: impl Fn(Event)) {
         }
 
         report(Some(s.status()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::voltage_percent;
+
+    #[test]
+    fn voltage_curve() {
+        assert_eq!(voltage_percent(0), None);
+        assert_eq!(voltage_percent(4200), Some(100));
+        assert_eq!(voltage_percent(3810), Some(50));
+        assert_eq!(voltage_percent(3400), Some(0));
+        let mid = voltage_percent(3835).unwrap();
+        assert!((50..=60).contains(&mid));
+        // monotonic
+        let mut last = 0;
+        for mv in (3400..4300).step_by(5) {
+            let p = voltage_percent(mv).unwrap();
+            assert!(p >= last, "{mv} mV");
+            last = p;
+        }
     }
 }

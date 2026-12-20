@@ -21,7 +21,9 @@ pub const RECEIVER_PIDS: &[u16] = &[
 
 pub const FEAT_ROOT: u16 = 0x0000;
 pub const FEAT_DEVICE_NAME: u16 = 0x0005;
+pub const FEAT_BATTERY_VOLTAGE: u16 = 0x1001;
 pub const FEAT_UNIFIED_BATTERY: u16 = 0x1004;
+pub const FEAT_COLOR_LED_EFFECTS: u16 = 0x8070;
 pub const FEAT_RGB_EFFECTS: u16 = 0x8071;
 pub const FEAT_ONBOARD_PROFILES: u16 = 0x8100;
 

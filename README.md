@@ -31,6 +31,7 @@ What it deliberately doesn't do: macro recording, per-game profile switching, cl
 Built and tested on a **G502 X PLUS**, over both the LIGHTSPEED receiver and the USB cable. It should also work with other Logitech HID++ 2.0 mice:
 
 - Mice with `UNIFIED_BATTERY (0x1004)` and `RGB_EFFECTS (0x8071)` get both battery and lighting.
+- **G502 LIGHTSPEED** (the original 2019 wireless G502) and other mice of that generation: battery from `BATTERY_VOLTAGE (0x1001)`, with the percentage estimated from the cell voltage, and lighting through `COLOR_LED_EFFECTS (0x8070)` on every zone (logo + DPI indicator). The Mouse page works on them too; button names come from the mouse's factory profile.
 - Mice without RGB still get the battery icon.
 
 Windows 10/11 only (needs WebView2, which ships with Windows 11).
@@ -130,12 +131,12 @@ Windows splits the receiver's vendor interface into short (`0x10`) and long (`0x
 
 On connect or wake it:
 
-1. Resolves feature indices (`0x1004` battery, `0x8071` RGB effects, `0x8100` onboard profiles).
+1. Resolves feature indices (`0x1004` or `0x1001` battery, `0x8071` or `0x8070` lighting, `0x8100` onboard profiles).
 2. Puts the mouse in onboard mode so DPI and buttons come from the mouse's own profile.
-3. Claims the LED pipeline from firmware (`RGB_EFFECTS` SetSWControl).
-4. Sets the cluster effect, looked up by effect id from the mouse's own effect table.
+3. Claims the LED pipeline from firmware (`RGB_EFFECTS` SetSWControl; `0x8070` mice need no claim).
+4. Sets the effect on each cluster/zone, looked up by effect id from the mouse's own effect table.
 
-Battery comes from `UNIFIED_BATTERY` events plus a 60 s poll.
+Battery comes from `UNIFIED_BATTERY` / `BATTERY_VOLTAGE` events plus a 60 s poll.
 
 Protocol details cross-checked against [Solaar](https://github.com/pwr-Solaar/Solaar)'s documentation of the G502 X PLUS. No Solaar code is included.
 
