@@ -51,6 +51,22 @@ mod imp {
         let _ = Command::new("notepad").arg(path).spawn();
     }
 
+    /// Put text on the clipboard via Windows' clip.exe. WebView2's
+    /// navigator.clipboard isn't usable from the panel, so copying is done here.
+    pub fn copy_text(text: &str) -> bool {
+        use std::io::Write;
+        use std::process::Stdio;
+        let Ok(mut child) = Command::new("clip")
+            .stdin(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        else {
+            return false;
+        };
+        let wrote = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()).is_ok()).unwrap_or(false);
+        child.wait().map(|s| s.success()).unwrap_or(false) && wrote
+    }
+
     fn dword(path: &str, name: &str) -> Option<u32> {
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(path, KEY_READ)
@@ -150,6 +166,9 @@ mod imp {
     }
     pub fn open_in_editor(path: &std::path::Path) {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+    pub fn copy_text(_text: &str) -> bool {
+        false
     }
     pub fn taskbar_light() -> bool {
         false

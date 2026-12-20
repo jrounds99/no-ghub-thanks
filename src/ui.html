@@ -347,7 +347,7 @@
   $('updbtn').onclick = () => send('install_update');
   $('edit').onclick = () => send('open_file');
   $('quit').onclick = () => send('quit');
-  $('fix').onclick = () => { navigator.clipboard.writeText(state.fix); $('fix').textContent = 'Copied — paste into PowerShell'; };
+  $('fix').onclick = () => { send('copy_fix'); $('fix').textContent = 'Copied — paste into PowerShell'; };
   document.addEventListener('keydown', e => { if (e.key === 'Escape') send('hide'); });
   document.addEventListener('contextmenu', e => e.preventDefault());
   send('ready');

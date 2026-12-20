@@ -811,6 +811,11 @@ fn main() {
                             cfg.save();
                             apply = true;
                         }
+                        "copy_fix" => {
+                            if !platform::copy_text(platform::LAMPARRAY_FIX) {
+                                platform::toast("Couldn't copy", platform::LAMPARRAY_FIX);
+                            }
+                        }
                         "autostart" => {
                             platform::set_autostart(msg.on);
                             auto_i.set_checked(msg.on);
